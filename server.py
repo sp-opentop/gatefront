@@ -1,23 +1,48 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-GATEFRONT 枪火军团 —— 同源后端服务（零依赖，仅用 Python 标准库）
+GATEFRONT 枪火军团 —— 同源后端服务
 - 托管静态站点（index.html / assets / standings.json）
 - GET/POST /api/v2/board      榜单查询 / 加入 / 改名
 - POST      /api/v2/replay     战绩回执（兼容前端分段提交协议）
 - GET       /standings.json    由数据库生成静态快照
+- 数据库：MySQL（pymysql，纯 Python 驱动）
 
-运行: python3 server.py [端口]   默认 8124
+运行:
+    pip install pymysql
+    GATEFRONT_DB="mysql://user:pass@host:3306/gatefront" python3 server.py [端口]
+默认端口 8124；默认连接串见 DB_URL。
 """
-import json, os, re, secrets, sqlite3, sys, time
+import json, os, re, secrets, sys, time
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
+
+import pymysql
+from pymysql.cursors import DictCursor
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(ROOT, "data", "board.db")
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8124
 
+# 例如: mysql://root:Dd7357046999%40@127.0.0.1:3306/gatefront
+DB_URL = os.environ.get(
+    "GATEFRONT_DB",
+    "mysql://root:Dd7357046999%40@127.0.0.1:3306/gatefront",
+)
+
+
+def parse_db_url(u):
+    p = urlparse(u)
+    return {
+        "host": p.hostname or "127.0.0.1",
+        "port": p.port or 3306,
+        "user": unquote(p.username or ""),
+        "password": unquote(p.password or ""),
+        "database": (p.path or "").lstrip("/") or None,
+    }
+
+
+DB_CONF = parse_db_url(DB_URL)
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -30,7 +55,6 @@ CONTENT_TYPES = {
     ".woff2": "font/woff2",
     ".ico": "image/x-icon",
 }
-
 CST = timezone(timedelta(hours=8))
 
 
@@ -39,7 +63,6 @@ def now_ms():
 
 
 def week_start_ms():
-    """北京时间本周一 00:00 的毫秒时间戳"""
     n = datetime.now(CST)
     monday = n - timedelta(days=n.weekday())
     monday = monday.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -47,55 +70,61 @@ def week_start_ms():
 
 
 def period_of(ms):
-    """与前端 Ba() 一致：周一为周期的序号"""
     return int((ms + 8 * 3600 * 1000 + 3 * 86400 * 1000) // (604800 * 1000))
 
 
 # ---------------------------------------------------------------- 数据库
 def db():
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
+    return pymysql.connect(charset="utf8mb4", cursorclass=DictCursor,
+                           autocommit=True, connect_timeout=10, **DB_CONF)
 
 
 def init_db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = db()
-    conn.executescript("""
+    """建库建表（不存在则创建）。不做数据兜底。"""
+    conf = dict(DB_CONF)
+    dbname = conf.pop("database", None)
+    conn = pymysql.connect(charset="utf8mb4", autocommit=True, **conf)
+    cur = conn.cursor()
+    if dbname:
+        cur.execute("CREATE DATABASE IF NOT EXISTS `%s` DEFAULT CHARACTER SET utf8mb4" % dbname)
+    cur.execute("USE `%s`" % dbname)
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS players(
-        token    TEXT PRIMARY KEY,
-        nickname TEXT NOT NULL DEFAULT '',
-        best     INTEGER NOT NULL DEFAULT 0,
-        meters   INTEGER NOT NULL DEFAULT 0,
-        bosses   INTEGER NOT NULL DEFAULT 0,
-        build    TEXT,
-        updated  INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE TABLE IF NOT EXISTS runs(
-        token   TEXT PRIMARY KEY,
-        seed    INTEGER NOT NULL,
-        state   TEXT NOT NULL,
-        frame   INTEGER NOT NULL DEFAULT 0,
-        saved   INTEGER NOT NULL DEFAULT 0,
-        updated INTEGER NOT NULL DEFAULT 0
-    );
+        token    VARCHAR(64) PRIMARY KEY,
+        nickname VARCHAR(64) NOT NULL DEFAULT '',
+        best     BIGINT NOT NULL DEFAULT 0,
+        meters   BIGINT NOT NULL DEFAULT 0,
+        bosses   BIGINT NOT NULL DEFAULT 0,
+        build    VARCHAR(64),
+        updated  BIGINT NOT NULL DEFAULT 0,
+        INDEX idx_best (best)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """)
-    conn.commit()
-    # 不做数据兜底：无榜单即为空
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS runs(
+        token   VARCHAR(64) PRIMARY KEY,
+        seed    BIGINT NOT NULL,
+        state   VARCHAR(255) NOT NULL,
+        frame   BIGINT NOT NULL DEFAULT 0,
+        saved   BIGINT NOT NULL DEFAULT 0,
+        updated BIGINT NOT NULL DEFAULT 0
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """)
     conn.close()
 
 
 # ---------------------------------------------------------------- 榜单
 def board_rows(scope="all", limit=None, token=None):
     conn = db()
+    cur = conn.cursor()
     sql = "SELECT token,nickname,best,meters,bosses,build,updated FROM players"
     args = []
     if scope == "week":
-        sql += " WHERE updated>=?"
+        sql += " WHERE updated>=%s"
         args.append(week_start_ms())
     sql += " ORDER BY best DESC, updated ASC"
-    rows = conn.execute(sql, args).fetchall()
+    cur.execute(sql, args)
+    rows = cur.fetchall()
     conn.close()
     out = []
     for i, r in enumerate(rows):
@@ -124,15 +153,12 @@ def standings_json():
 
 # ---------------------------------------------------------------- 回执
 def make_ticket(seed):
-    """v1.<45位随机><JSON([issued, seed, code, null, 794])>
-    前端 Ll() 会 parse slice(48)，并要求第5项=794、seed 为正整数。"""
     payload = json.dumps([now_ms(), int(seed), secrets.token_hex(8), None, 794],
                          separators=(",", ":"))
     return "v1." + secrets.token_hex(23)[:45] + payload
 
 
 def parse_state(s):
-    """状态串格式: 帧/分数/... —— 与前端 ut() 一致"""
     frame, saved = 0, 0
     if isinstance(s, str) and "/" in s:
         p = s.split("/")
@@ -151,7 +177,6 @@ def handle_replay(headers, body):
     token = headers.get("x-run") or ""
     publish = headers.get("x-publish") == "1"
     guest = headers.get("x-guest") == "1"
-    preview = headers.get("x-preview") == "1"
     if not re.fullmatch(r"[0-9a-f]{64}", token or ""):
         return 400, {"error": "invalid"}
     try:
@@ -163,26 +188,23 @@ def handle_replay(headers, body):
 
     segments = data[2:]
     conn = db()
-    row = conn.execute("SELECT * FROM runs WHERE token=?", (token,)).fetchone()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM runs WHERE token=%s", (token,))
+    row = cur.fetchone()
     seed = row["seed"] if row else secrets.randbelow(2 ** 31)
 
     if not segments:
-        # 首次握手：返回 ready
         state = "0/0"
         frame, saved = 0, 0
         ticket = make_ticket(seed)
-        conn.execute(
-            "INSERT INTO runs(token,seed,state,frame,saved,updated) VALUES(?,?,?,?,?,?) "
-            "ON CONFLICT(token) DO UPDATE SET seed=excluded.seed, updated=excluded.updated",
+        cur.execute(
+            "INSERT INTO runs(token,seed,state,frame,saved,updated) VALUES(%s,%s,%s,%s,%s,%s) "
+            "ON DUPLICATE KEY UPDATE seed=VALUES(seed), updated=VALUES(updated)",
             (token, seed, state, frame, saved, now_ms()))
-        conn.commit()
         conn.close()
-        return 200, {
-            "kind": "ready", "seed": seed, "state": state, "ticket": ticket,
-            "ranked": True, "top": 0, "visitor": False, "saved": 0,
-        }
+        return 200, {"kind": "ready", "seed": seed, "state": state, "ticket": ticket,
+                     "ranked": True, "top": 0, "visitor": False, "saved": 0}
 
-    # 后续：原样回显前端最后一段的状态串，保证前端 "wrong receipt" 校验通过
     last = segments[-1]
     try:
         last_obj = json.loads(last) if isinstance(last, str) else last
@@ -195,32 +217,28 @@ def handle_replay(headers, body):
     if not state:
         state = "%d/%d" % (frame, saved)
 
-    # 发布时把成绩并入榜单
     if publish:
-        score = saved
-        conn.execute(
-            "INSERT INTO players(token,nickname,best,meters,bosses,build,updated) VALUES(?,?,?,?,?,?,?) "
-            "ON CONFLICT(token) DO UPDATE SET best=MAX(best,excluded.best), updated=excluded.updated",
-            (token, "", score, 0, 0, "", now_ms()))
-    conn.execute(
-        "INSERT INTO runs(token,seed,state,frame,saved,updated) VALUES(?,?,?,?,?,?) "
-        "ON CONFLICT(token) DO UPDATE SET state=excluded.state, frame=excluded.frame, "
-        "saved=excluded.saved, updated=excluded.updated",
+        cur.execute(
+            "INSERT INTO players(token,nickname,best,meters,bosses,build,updated) "
+            "VALUES(%s,%s,%s,%s,%s,%s,%s) "
+            "ON DUPLICATE KEY UPDATE best=GREATEST(best,VALUES(best)), updated=VALUES(updated)",
+            (token, "", saved, 0, 0, "", now_ms()))
+    cur.execute(
+        "INSERT INTO runs(token,seed,state,frame,saved,updated) VALUES(%s,%s,%s,%s,%s,%s) "
+        "ON DUPLICATE KEY UPDATE state=VALUES(state), frame=VALUES(frame), "
+        "saved=VALUES(saved), updated=VALUES(updated)",
         (token, seed, state, frame, saved, now_ms()))
-    conn.commit()
     conn.close()
 
     first = ""
     if isinstance(last_obj, list) and last_obj:
         first = last_obj[0] if isinstance(last_obj[0], str) else ""
     kind = "time" if first == "sync" else ("save" if first in ("pick", "refresh") else first or "time")
-    ticket = make_ticket(seed)
-    resp = {
+    return 200, {
         "kind": kind, "seed": seed, "state": state, "frame": frame,
-        "ticket": ticket, "saved": saved,
+        "ticket": make_ticket(seed), "saved": saved,
         "result": {"best": saved, "meters": 0, "bosses": 0, "build": ""},
     }
-    return 200, resp
 
 
 # ---------------------------------------------------------------- HTTP
@@ -230,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print("[%s] %s" % (self.command, self.path))
 
-    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
         elif isinstance(body, str):
@@ -239,17 +257,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        if extra:
-            for k, v in extra.items():
-                self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def _static(self, path):
         rel = path.lstrip("/") or "index.html"
-        if rel in ("", "index.html"):
-            rel = "index.html"
         full = os.path.normpath(os.path.join(ROOT, rel))
         if not full.startswith(ROOT) or not os.path.isfile(full):
             return self._send(404, {"error": "not found"})
@@ -269,24 +282,21 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
-        u = urlparse(self.path)
-        p = u.path
+        p = urlparse(self.path).path
         if p in ("/", "/index.html") or p.startswith("/assets/") or p == "/favicon.ico":
             return self._static(p)
         if p == "/standings.json":
             return self._send(200, standings_json())
         if p == "/api/v2/board":
-            q = parse_qs(u.query)
+            q = parse_qs(urlparse(self.path).query)
             scope = (q.get("scope", ["all"])[0]) or "all"
             limit = q.get("limit", [None])[0]
             token = q.get("token", [None])[0]
-            rows = board_rows(scope=scope, limit=limit, token=token)
-            return self._send(200, {"rows": rows})
+            return self._send(200, {"rows": board_rows(scope=scope, limit=limit, token=token)})
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        u = urlparse(self.path)
-        p = u.path
+        p = urlparse(self.path).path
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         if p == "/api/v2/board":
@@ -298,26 +308,23 @@ class Handler(BaseHTTPRequestHandler):
             token = req.get("token") or ""
             scope = req.get("scope") or "all"
             if action == "list":
-                rows = board_rows(scope=scope, limit=req.get("limit"), token=token)
-                return self._send(200, {"rows": rows})
+                return self._send(200, {"rows": board_rows(scope=scope, limit=req.get("limit"), token=token)})
             if action in ("join", "name"):
                 nick = str(req.get("nickname") or "").strip()[:24]
                 if not re.fullmatch(r"[0-9a-f]{64}", token or ""):
                     return self._send(400, {"error": "invalid"})
                 conn = db()
-                row = conn.execute("SELECT * FROM players WHERE token=?", (token,)).fetchone()
+                cur = conn.cursor()
+                cur.execute("SELECT best FROM players WHERE token=%s", (token,))
+                row = cur.fetchone()
                 best = int(req.get("best") or (row["best"] if row else 0))
-                if row:
-                    conn.execute("UPDATE players SET nickname=?, best=MAX(best,?), updated=? WHERE token=?",
-                                 (nick, best, now_ms(), token))
-                else:
-                    conn.execute(
-                        "INSERT INTO players(token,nickname,best,meters,bosses,build,updated) VALUES(?,?,?,?,?,?,?)",
-                        (token, nick, best, 0, 0, "", now_ms()))
-                conn.commit()
+                cur.execute(
+                    "INSERT INTO players(token,nickname,best,meters,bosses,build,updated) "
+                    "VALUES(%s,%s,%s,%s,%s,%s,%s) "
+                    "ON DUPLICATE KEY UPDATE nickname=VALUES(nickname), best=GREATEST(best,VALUES(best)), updated=VALUES(updated)",
+                    (token, nick, best, 0, 0, "", now_ms()))
                 conn.close()
-                rows = board_rows(scope="all", token=token)
-                me = next((r for r in rows if r["mine"]), None)
+                me = next((r for r in board_rows("all", token=token) if r["mine"]), None)
                 return self._send(200, me or {"nickname": nick, "best": best, "rank": None, "mine": True})
             return self._send(400, {"error": "unknown action"})
         if p == "/api/v2/replay":
@@ -328,8 +335,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print("GATEFRONT backend + static: http://127.0.0.1:%d  (root=%s)" % (PORT, ROOT))
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print("GATEFRONT backend + static: http://0.0.0.0:%d  db=%s@%s:%s/%s"
+          % (PORT, DB_CONF["user"], DB_CONF["host"], DB_CONF["port"], DB_CONF["database"]))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
