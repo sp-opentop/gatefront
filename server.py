@@ -217,17 +217,22 @@ def handle_replay(headers, body):
     if not state:
         state = "%d/%d" % (frame, saved)
 
-    if publish:
-        cur.execute(
-            "INSERT INTO players(token,nickname,best,meters,bosses,build,updated) "
-            "VALUES(%s,%s,%s,%s,%s,%s,%s) "
-            "ON DUPLICATE KEY UPDATE best=GREATEST(best,VALUES(best)), updated=VALUES(updated)",
-            (token, "", saved, 0, 0, "", now_ms()))
+    is_end = isinstance(last_obj, list) and bool(last_obj) and last_obj[0] == "end"
+    if publish or is_end:
+        cur.execute("SELECT 1 FROM players WHERE token=%s", (token,))
+        known = cur.fetchone() is not None
+        if publish or known:
+            cur.execute(
+                "INSERT INTO players(token,nickname,best,meters,bosses,build,updated) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE best=GREATEST(best,VALUES(best)), updated=VALUES(updated)",
+                (token, "", saved, 0, 0, "", now_ms()))
     cur.execute(
         "INSERT INTO runs(token,seed,state,frame,saved,updated) VALUES(%s,%s,%s,%s,%s,%s) "
         "ON DUPLICATE KEY UPDATE state=VALUES(state), frame=VALUES(frame), "
         "saved=VALUES(saved), updated=VALUES(updated)",
         (token, seed, state, frame, saved, now_ms()))
+    print("[replay] token=%s publish=%s end=%s frame=%d saved=%d" % (token[:8], publish, is_end, frame, saved))
     conn.close()
 
     first = ""
